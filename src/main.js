@@ -965,6 +965,77 @@ function folderOptions(selected, excludeTree = null) {
   return h;
 }
 
+// ------------------------------------------------------------------ posição do mapa
+
+const VIEW_KEY = 'pvarea.view.v1';
+function saveView() {
+  if (!map) return;
+  try {
+    const c = map.getCenter();
+    localStorage.setItem(VIEW_KEY, JSON.stringify({ lat: c.lat, lng: c.lng, zoom: map.getZoom(), bearing: map.getBearing ? map.getBearing() : 0 }));
+  } catch { /* sem espaço: ignora */ }
+}
+function loadView() {
+  try {
+    const v = JSON.parse(localStorage.getItem(VIEW_KEY) || 'null');
+    if (v && isFinite(v.lat) && isFinite(v.lng) && isFinite(v.zoom) && Math.abs(v.lat) <= 85) return v;
+  } catch { /* corrompido */ }
+  return null;
+}
+
+// ------------------------------------------------------------------ mover medições para outra pasta
+
+/** Escolha da pasta de destino. Resolve com o id da pasta, '' (sem pasta) ou null (cancelou). */
+function pickFolder(title, current) {
+  return new Promise(resolve => {
+    let done = false;
+    const finish = v => { if (done) return; done = true; resolve(v); };
+    const opts = folderList(db).map(({ folder, depth }) =>
+      `<button class="btn pick${folder.id === current ? ' cur' : ''}" data-dest="${folder.id}" type="button" style="padding-left:${14 + depth * 18}px">📁 ${esc(folder.name)}</button>`).join('');
+    const body = openSheet(`${head(title)}
+      <div class="sheet-scroll menu">
+        <button class="btn primary" id="pkNew" type="button">+ Nova pasta</button>
+        ${opts || '<p class="hint">Nenhuma pasta ainda: crie uma acima.</p>'}
+        <button class="btn pick${!current ? ' cur' : ''}" data-dest="" type="button">(sem pasta)</button>
+      </div>`, { onClose: () => finish(null) });
+    body.querySelectorAll('[data-dest]').forEach(b => { b.onclick = () => { finish(b.dataset.dest); closeSheet(false); }; });
+    $('pkNew').onclick = async () => {
+      const name = await askText('Nova pasta', '', 'Criar');
+      if (!name) return;
+      const f = addFolder(db, name, null);
+      finish(f.id);
+      closeSheet(false);
+    };
+  });
+}
+
+/** Move as medições e volta para a lista. */
+async function moveItems(ids, title) {
+  if (!ids.length) return;
+  const items = db.items.filter(i => ids.includes(i.id));
+  const cur = items.every(i => i.folderId === items[0].folderId) ? (items[0].folderId || '') : undefined;
+  const dest = await pickFolder(title, cur);
+  if (dest === null) { openFolders(); return; }
+  for (const it of items) it.folderId = dest || null;
+  if (dest) {
+    db.activeFolder = dest;
+    for (const fid of [dest, ...ancestorIds(dest)]) { const f = db.folders.find(x => x.id === fid); if (f) f.open = true; }
+  }
+  pickMode = null;
+  persist(); renderItems(); updateChip();
+  openFolders();
+  toast(`${items.length} ${items.length === 1 ? 'medição movida' : 'medições movidas'} para ${dest ? folderPath(db, dest) : '(sem pasta)'}`);
+}
+
+function ancestorIds(fid) {
+  const out = [];
+  let f = db.folders.find(x => x.id === fid);
+  while (f && f.parentId && out.length < 50) { out.push(f.parentId); f = db.folders.find(x => x.id === f.parentId); }
+  return out;
+}
+
+let pickMode = null;   // Set de ids marcados na lista (modo "Selecionar")
+
 // ------------------------------------------------------------------ medição (item)
 
 function openItemSheet(id, fresh = null) {
@@ -1079,8 +1150,11 @@ function openFolders() {
     else if (it.type === 'line') dot = `<span class="dot line" style="border-color:${s.stroke}"></span>`;
     else dot = `<span class="dot pt" style="border-color:#fff;background:${(POINT_ICONS[it.icon] || POINT_ICONS.red).color}"></span>`;
     const info = it.type === 'polygon' ? fmtArea(itemArea(it), sec()) : it.type === 'line' ? fmtDist(itemLength(it)) : (POINT_ICONS[it.icon] || POINT_ICONS.red).label;
-    rows.push(`<div class="trow" style="padding-left:${10 + depth * 18}px">
-      <button class="eye${it.visible === false ? ' off' : ''}" data-eye-item="${it.id}" type="button" aria-label="Mostrar/ocultar">${EYE}</button>${dot}
+    const lead = pickMode
+      ? `<span class="ck${pickMode.has(it.id) ? ' on' : ''}" aria-hidden="true"></span>`
+      : `<button class="eye${it.visible === false ? ' off' : ''}" data-eye-item="${it.id}" type="button" aria-label="Mostrar/ocultar">${EYE}</button>`;
+    rows.push(`<div class="trow${pickMode && pickMode.has(it.id) ? ' picked' : ''}" style="padding-left:${10 + depth * 18}px">
+      ${lead}${dot}
       <button class="nm" data-item="${it.id}" type="button"><div>${esc(it.name)}</div><small>${esc(info)}</small></button></div>`);
   };
   const walk = (parentId, depth) => {
@@ -1101,7 +1175,8 @@ function openFolders() {
   walk(null, 0);
   const loose = folderItems(db, null);
   if (loose.length) {
-    rows.push(`<div class="trow folder"><span class="tw"></span><div class="nm"><div>Sem pasta</div><small>${loose.length} ${loose.length === 1 ? 'medição' : 'medições'}</small></div></div>`);
+    rows.push(`<div class="trow folder"><span class="tw"></span><div class="nm"><div>Sem pasta</div><small>${loose.length} ${loose.length === 1 ? 'medição' : 'medições'}</small></div>
+      ${pickMode ? '' : '<button class="btn small mvall" id="fLoose" type="button">Mover para pasta</button>'}</div>`);
     for (const it of loose) itemRow(it, 1);
   }
   const total = folderTotals(db, null);
@@ -1109,16 +1184,39 @@ function openFolders() {
 
   const body = openSheet(`${head('Pastas e medições')}
     <div class="sheet-scroll">
-      <div class="row wrap" style="margin-top:0">
+      ${pickMode ? `<div class="pickbar"><span>${pickMode.size} ${pickMode.size === 1 ? 'selecionada' : 'selecionadas'}</span>
+        <button class="btn small primary" id="pkMove" type="button"${pickMode.size ? '' : ' disabled'}>Mover para…</button>
+        <button class="btn small" id="pkCancel" type="button">Cancelar</button></div>` : `<div class="row wrap" style="margin-top:0">
         <button class="btn small" id="fNew" type="button">+ Nova pasta</button>
+        <button class="btn small" id="fPick" type="button"${db.items.length ? '' : ' disabled'}>Selecionar e mover</button>
         <button class="btn small" id="fImport" type="button">Importar KML/KMZ</button>
         <button class="btn small" id="fAll" type="button"${db.items.length ? '' : ' disabled'}>Exportar tudo</button>
-      </div>
+      </div>`}
       <p class="hint" style="margin:8px 0 10px">Toque no nome de uma pasta para deixá-la ativa: as próximas medições vão para ela. Total: ${total.count} medições · ${esc(fmtArea(total.area, sec()))}</p>
       <div class="tree">${rows.join('') || '<div class="empty">Nenhuma pasta ainda.<br>Crie uma pasta (por exemplo, o nome da fazenda) e todas as medições que você fizer vão para dentro dela.</div>'}</div>
-    </div>`, { full: true });
+    </div>`, { full: true, onClose: () => { pickMode = null; } });
   body.querySelector('.sheet-scroll').scrollTop = scrollTop;
 
+  if (pickMode) {
+    $('pkMove').onclick = () => moveItems([...pickMode], `Mover ${pickMode.size} ${pickMode.size === 1 ? 'medição' : 'medições'} para`);
+    $('pkCancel').onclick = () => { pickMode = null; openFolders(); };
+    body.querySelectorAll('[data-item]').forEach(b => b.onclick = () => {
+      const id = b.dataset.item;
+      if (pickMode.has(id)) pickMode.delete(id); else pickMode.add(id);
+      openFolders();
+    });
+    // tocar numa pasta marca (ou desmarca) tudo que está dentro dela
+    body.querySelectorAll('[data-folder]').forEach(b => b.onclick = () => {
+      const ids = itemsDeep(db, b.dataset.folder).map(i => i.id);
+      const all = ids.length && ids.every(i => pickMode.has(i));
+      ids.forEach(i => all ? pickMode.delete(i) : pickMode.add(i));
+      openFolders();
+    });
+    body.querySelectorAll('[data-menu],[data-eye-folder]').forEach(b => { b.style.visibility = 'hidden'; });
+    return;
+  }
+  if ($('fLoose')) $('fLoose').onclick = () => moveItems(loose.map(i => i.id), `Mover ${loose.length} ${loose.length === 1 ? 'medição sem pasta' : 'medições sem pasta'} para`);
+  $('fPick').onclick = () => { pickMode = new Set(); openFolders(); };
   $('fNew').onclick = async () => {
     const name = await askText('Nova pasta', '', 'Criar');
     if (!name) return;
@@ -1559,8 +1657,15 @@ async function init() {
   selLayer = L.layerGroup().addTo(map);
   L.control.scale({ imperial: false, position: 'bottomright' }).addTo(map);
 
+  // volta exatamente onde estava (o Android pode fechar o app em segundo plano)
+  const saved = loadView();
   const start = allCoords(db.items.filter(i => isVisible(db, i)));
-  if (start.length) fitTo(start); else map.setView([-12.6, -41.7], 6);
+  if (saved) {
+    map.setView([saved.lat, saved.lng], saved.zoom, { animate: false });
+    if (saved.bearing) map.setBearing(saved.bearing);
+  } else if (start.length) fitTo(start); else map.setView([-12.6, -41.7], 6);
+  let viewTimer = 0;
+  map.on('moveend zoomend rotate', () => { clearTimeout(viewTimer); viewTimer = setTimeout(saveView, 400); });
 
   let lastHint = 0;
   map.on('click', e => {
@@ -1615,6 +1720,7 @@ async function init() {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       saveDb(db);
+      saveView();
       if (!(draw && draw.recording)) stopGps();   // minimizado: desliga para poupar bateria
     } else {
       startGps();
